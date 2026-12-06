@@ -15,6 +15,7 @@ from app.main import app
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     db_file = str(tmp_path / "api_test.db")
+    monkeypatch.setenv("USE_FIRESTORE", "false")
     monkeypatch.setenv("DB_PATH", db_file)
     init_db(db_path=db_file, force_reset=True)
     with TestClient(app) as c:

@@ -19,24 +19,15 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-from app.agents.credit_agent import evaluate_nbfc_credit
+from app.agents.adk_agents import dispatch_adk_tool, root_dispatcher_agent
 from app.agents.ledger_agent import (
-    correct_last_khata_entry,
     generate_daily_summary,
-    get_customer_balance,
-    record_khata_entry,
     resolve_hitl_khata,
 )
 from app.agents.prompts import SYSTEM_INSTRUCTION
-from app.agents.restock_agent import (
-    add_inventory_sku,
-    calculate_retail_bill,
-    check_inventory_and_create_po,
-    get_inventory_status,
-    resolve_hitl_po,
-    update_inventory_stock,
-)
+from app.agents.restock_agent import resolve_hitl_po
 from app.db import fetch_full_state, init_db, save_chat_message
+from app.security import screen_user_input
 from app.telemetry import TurnTelemetry
 
 load_dotenv()
@@ -257,68 +248,17 @@ def _build_tool_declarations() -> list[types.FunctionDeclaration]:
 
 
 def _execute_tool(name: str, args: dict[str, Any], session_id: str = "default") -> dict[str, Any]:
-    if name == "record_khata_entry":
-        raw_amt = args.get("amount_inr")
-        return record_khata_entry(
-            customer_name=args.get("customer_name"),
-            entry_type=args.get("entry_type"),
-            amount_inr=float(raw_amt) if raw_amt is not None else None,
-            items_summary=args.get("items_summary"),
-            unit_details=args.get("unit_details", ""),
-            confirm_new_customer=bool(args.get("confirm_new_customer", False)),
-            session_id=session_id,
-        )
     if name == "resolve_hitl_khata":
         return resolve_hitl_khata(
             decision=args.get("decision", "cancel"),
             hitl_id=args.get("hitl_id"),
-        )
-    if name == "correct_last_khata_entry":
-        return correct_last_khata_entry(
-            new_customer_name=args.get("new_customer_name"),
-            new_amount_inr=args.get("new_amount_inr"),
-            new_items_summary=args.get("new_items_summary"),
-            new_entry_type=args.get("new_entry_type"),
-        )
-    if name == "get_customer_balance":
-        return get_customer_balance(customer_name=args.get("customer_name", ""))
-    if name == "generate_daily_summary":
-        return generate_daily_summary()
-    if name == "get_inventory_status":
-        return get_inventory_status(sku_query=args.get("sku_query"))
-    if name == "calculate_retail_bill":
-        return calculate_retail_bill(items=args.get("items_text") or args.get("items", []))
-    if name == "add_inventory_sku":
-        raw_w = args.get("wholesale_price_inr")
-        raw_r = args.get("retail_price_inr")
-        raw_s = args.get("current_stock")
-        return add_inventory_sku(
-            name=args.get("name"),
-            current_stock=int(raw_s) if raw_s is not None else None,
-            unit=args.get("unit"),
-            wholesale_price_inr=float(raw_w) if raw_w is not None else None,
-            retail_price_inr=float(raw_r) if raw_r is not None else None,
-            retail_unit_label=args.get("retail_unit_label"),
-            session_id=session_id,
-        )
-    if name == "update_inventory_stock":
-        return update_inventory_stock(
-            sku_query=args.get("sku_query", ""),
-            new_stock=int(args.get("new_stock", 0)),
-        )
-    if name == "check_inventory_and_create_po":
-        return check_inventory_and_create_po(
-            sku_query=args.get("sku_query", ""),
-            quantity=int(args.get("quantity", 1)),
         )
     if name == "resolve_hitl_po":
         return resolve_hitl_po(
             decision=args.get("decision", "cancel"),
             po_id=args.get("po_id"),
         )
-    if name == "evaluate_nbfc_credit":
-        return evaluate_nbfc_credit()
-    return {"error": f"Unknown tool: {name}"}
+    return dispatch_adk_tool(name, args, session_id=session_id)
 
 
 def _create_genai_client() -> tuple[genai.Client, str]:
@@ -388,8 +328,18 @@ async def voice_websocket(websocket: WebSocket) -> None:
 
             def flush_tx(role: str) -> None:
                 if tx_buffers[role].strip():
-                    save_chat_message(role, tx_buffers[role])
+                    txt_to_save = tx_buffers[role]
                     tx_buffers[role] = ""
+                    asyncio.create_task(asyncio.to_thread(save_chat_message, role, txt_to_save))
+
+            async def push_state_async() -> None:
+                state = await asyncio.to_thread(fetch_full_state)
+                state["daily_summary"] = await asyncio.to_thread(generate_daily_summary)
+                snap = telemetry.record_usage(None)
+                try:
+                    await websocket.send_json({"type": "state_update", "state": state, "telemetry": snap})
+                except Exception:
+                    pass
 
             async def upstream_loop() -> None:
                 while True:
@@ -409,8 +359,13 @@ async def voice_websocket(websocket: WebSocket) -> None:
                         elif msg_type == "text":
                             telemetry.mark_user_turn_end()
                             txt = payload.get("text", "")
+                            verdict = await asyncio.to_thread(screen_user_input, txt)
+                            if not verdict["allowed"]:
+                                asyncio.create_task(asyncio.to_thread(save_chat_message, "agent", f"🛡️ {verdict['reason']}"))
+                                await websocket.send_json({"type": "security_blocked", "message": verdict["reason"]})
+                                continue
                             turn_state["seq"] += 1
-                            save_chat_message("user", txt)
+                            asyncio.create_task(asyncio.to_thread(save_chat_message, "user", txt))
                             await session.send_realtime_input(text=txt)
                         elif msg_type == "hitl_resolved":
                             decision = payload.get("decision", "confirm")
@@ -462,6 +417,10 @@ async def voice_websocket(websocket: WebSocket) -> None:
                                         await websocket.send_bytes(inline.data)
 
                             if getattr(server_content, "turn_complete", False):
+                                if tx_buffers["user"].strip():
+                                    verdict = screen_user_input(tx_buffers["user"])
+                                    if not verdict["allowed"]:
+                                        await websocket.send_json({"type": "security_blocked", "message": verdict["reason"]})
                                 flush_tx("user")
                                 flush_tx("agent")
                                 usage = getattr(response, "usage_metadata", None)
@@ -495,9 +454,14 @@ async def voice_websocket(websocket: WebSocket) -> None:
                                         "message": "Do NOT confirm yet. Wait for the shopkeeper to speak 'confirm' or tap the button on screen.",
                                     }
                                     is_dup_call = True
+                                elif tx_buffers["user"].strip() and not screen_user_input(tx_buffers["user"])["allowed"]:
+                                    reason = "Blocked by Google Cloud Model Armor: potential prompt injection or unsafe input detected."
+                                    await websocket.send_json({"type": "security_blocked", "message": reason})
+                                    result = {"status": "BLOCKED_BY_MODEL_ARMOR", "message": reason}
+                                    is_dup_call = True
                                 else:
                                     logger.info("Tool call: %s(%s)", fn_name, fn_args)
-                                    result = _execute_tool(fn_name, fn_args, session_id=session_id)
+                                    result = await asyncio.to_thread(_execute_tool, fn_name, fn_args, session_id)
                                     recent_tool_calls[cache_key] = (now_mono, result)
                                     is_dup_call = False
                                     if result.get("requires_hitl_confirmation"):
@@ -507,7 +471,16 @@ async def voice_websocket(websocket: WebSocket) -> None:
                                     types.FunctionResponse(
                                         id=fc.id,
                                         name=fn_name,
-                                        response={"result": result},
+                                        response=(
+                                            {
+                                                "result": {
+                                                    "status": "ALREADY_HANDLED",
+                                                    "instruction": "Already executed and spoken to the user. Stay silent and do NOT repeat.",
+                                                }
+                                            }
+                                            if is_dup_call
+                                            else {"result": result}
+                                        ),
                                     )
                                 )
 
@@ -525,17 +498,7 @@ async def voice_websocket(websocket: WebSocket) -> None:
                                 )
 
                             await session.send_tool_response(function_responses=fn_responses)
-
-                            state = fetch_full_state()
-                            state["daily_summary"] = generate_daily_summary()
-                            snap = telemetry.record_usage(None)
-                            await websocket.send_json(
-                                {
-                                    "type": "state_update",
-                                    "state": state,
-                                    "telemetry": snap,
-                                }
-                            )
+                            asyncio.create_task(push_state_async())
 
             upstream_task = asyncio.create_task(upstream_loop())
             downstream_task = asyncio.create_task(downstream_loop())

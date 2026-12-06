@@ -100,6 +100,18 @@ function appendAuditCard(auditText) {
   transcriptFeed.appendChild(card);
   transcriptFeed.scrollTop = transcriptFeed.scrollHeight;
 }
+function appendSecurityCard(message) {
+  resetTranscriptBubble();
+  const card = document.createElement("div");
+  card.className = "rounded-xl p-3 text-xs border bg-rose-50 border-rose-200 text-rose-900 shadow-sm animate-fade-slide";
+  card.innerHTML = `
+    <div class="text-[10px] uppercase tracking-wider font-bold text-rose-700 mb-1">🛡️ Google Cloud Model Armor</div>
+    <div class="font-medium leading-relaxed">${message}</div>
+  `;
+  transcriptFeed.appendChild(card);
+  transcriptFeed.scrollTop = transcriptFeed.scrollHeight;
+}
+
 function showThinkingIndicator() {
   if (document.getElementById("thinkingBubble")) return;
   const el = document.createElement("div");
@@ -215,6 +227,82 @@ function playPcm24k(arrayBuffer) {
   };
 }
 
+// --- WebSocket & Audio Lifecycle ---
+function ensureWebSocket(onOpenCallback) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    if (onOpenCallback) onOpenCallback();
+    return;
+  }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws/voice`);
+  ws.binaryType = "arraybuffer";
+
+  ws.onopen = () => {
+    if (onOpenCallback) onOpenCallback();
+  };
+
+  ws.onmessage = (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      hideThinkingIndicator();
+      playPcm24k(event.data);
+      return;
+    }
+
+    const msg = JSON.parse(event.data);
+    if (msg.type === "thinking") {
+      showThinkingIndicator();
+    } else if (msg.type === "interrupted") {
+      hideThinkingIndicator();
+      flushPlaybackQueue();
+      resetTranscriptBubble();
+    } else if (msg.type === "transcript") {
+      appendTranscript(msg.role, msg.text);
+    } else if (msg.type === "latency") {
+      latencyValue.textContent = `${msg.latency_ms} ms`;
+    } else if (msg.type === "telemetry" && msg.telemetry) {
+      hideThinkingIndicator();
+      updateTelemetry(msg.telemetry);
+      resetTranscriptBubble();
+    } else if (msg.type === "state_update") {
+      if (msg.telemetry) updateTelemetry(msg.telemetry);
+      if (msg.state) renderState(msg.state);
+      resetTranscriptBubble();
+    } else if (msg.type === "hitl_prompt" && (msg.items || msg.po)) {
+      const incoming = msg.items || [msg.po];
+      const merged = [...pendingHitlItems];
+      incoming.forEach((item) => {
+        if (item && item.po_id && !merged.some((m) => m.po_id === item.po_id)) {
+          merged.push(item);
+        }
+      });
+      showHitlModal(merged);
+    } else if (msg.type === "hitl_closed") {
+      hitlModal.classList.add("hidden");
+      pendingHitlPoId = null;
+      pendingHitlItems = [];
+    } else if (msg.type === "daily_summary" && msg.summary) {
+      showSummaryModal(msg.summary);
+    } else if (msg.type === "security_blocked") {
+      hideThinkingIndicator();
+      flushPlaybackQueue();
+      appendSecurityCard(msg.message || "Blocked by Google Cloud Model Armor.");
+    } else if (msg.type === "error") {
+      hideThinkingIndicator();
+      appendTranscript("agent", `⚠️ ${msg.message}`);
+    }
+  };
+
+  ws.onerror = () => {
+    hideThinkingIndicator();
+    appendTranscript("agent", "⚠️ Connection error — please check if the server is running.");
+    stopLiveCounter();
+  };
+
+  ws.onclose = () => {
+    stopLiveCounter();
+  };
+}
+
 // --- Start / Stop Live Voice Counter ---
 async function startLiveCounter() {
   // Unlock playback AudioContext directly inside user click gesture
@@ -226,14 +314,10 @@ async function startLiveCounter() {
   }
   nextPlayTime = playbackCtx.currentTime;
 
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/ws/voice`);
-  ws.binaryType = "arraybuffer";
-
   bargeInBadge.textContent = "● Connecting...";
   bargeInBadge.classList.remove("hidden");
 
-  ws.onopen = async () => {
+  ensureWebSocket(async () => {
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -273,64 +357,7 @@ async function startLiveCounter() {
       appendTranscript("agent", `Microphone error: ${err.message}`);
       stopLiveCounter();
     }
-  };
-
-  ws.onmessage = (event) => {
-    if (event.data instanceof ArrayBuffer) {
-      hideThinkingIndicator();
-      playPcm24k(event.data);
-      return;
-    }
-
-    const msg = JSON.parse(event.data);
-    if (msg.type === "thinking") {
-      showThinkingIndicator();
-    } else if (msg.type === "interrupted") {
-      hideThinkingIndicator();
-      flushPlaybackQueue();
-      resetTranscriptBubble();
-    } else if (msg.type === "transcript") {
-      appendTranscript(msg.role, msg.text);
-    } else if (msg.type === "latency") {
-      hideThinkingIndicator();
-      latencyValue.textContent = `${msg.latency_ms} ms`;
-    } else if (msg.type === "telemetry" && msg.telemetry) {
-      hideThinkingIndicator();
-      updateTelemetry(msg.telemetry);
-      resetTranscriptBubble();
-    } else if (msg.type === "state_update") {
-      hideThinkingIndicator();
-      if (msg.telemetry) updateTelemetry(msg.telemetry);
-      if (msg.state) renderState(msg.state);
-      resetTranscriptBubble();
-    } else if (msg.type === "hitl_prompt" && (msg.items || msg.po)) {
-      const incoming = msg.items || [msg.po];
-      const merged = [...pendingHitlItems];
-      incoming.forEach((item) => {
-        if (item && item.po_id && !merged.some((m) => m.po_id === item.po_id)) {
-          merged.push(item);
-        }
-      });
-      showHitlModal(merged);
-    } else if (msg.type === "hitl_closed") {
-      hitlModal.classList.add("hidden");
-      pendingHitlPoId = null;
-      pendingHitlItems = [];
-    } else if (msg.type === "daily_summary" && msg.summary) {
-      showSummaryModal(msg.summary);
-    } else if (msg.type === "error") {
-      appendTranscript("agent", `⚠️ ${msg.message}`);
-    }
-  };
-
-  ws.onerror = () => {
-    appendTranscript("agent", "⚠️ Connection error — please check if the server is running.");
-    stopLiveCounter();
-  };
-
-  ws.onclose = () => {
-    stopLiveCounter();
-  };
+  });
 }
 
 function stopLiveCounter() {
@@ -369,19 +396,27 @@ micToggleBtn.addEventListener("click", () => {
   else startLiveCounter();
 });
 
-// --- Optional Text Fallback Command ---
-textCommandForm.addEventListener("submit", (e) => {
+// --- Optional Text Fallback Command (auto-connects WebSocket if not yet open) ---
+textCommandForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const txt = textCommandInput.value.trim();
   if (!txt) return;
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    appendTranscript("user", txt);
-    showThinkingIndicator();
-    ws.send(JSON.stringify({ type: "text", text: txt }));
-    textCommandInput.value = "";
-  } else {
-    appendTranscript("agent", "Please click 'Start Live Voice Counter' first to connect the Gemini Live session.");
+
+  if (!playbackCtx) {
+    playbackCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
   }
+  if (playbackCtx.state === "suspended") {
+    await playbackCtx.resume();
+  }
+  nextPlayTime = playbackCtx.currentTime;
+
+  appendTranscript("user", txt);
+  showThinkingIndicator();
+  textCommandInput.value = "";
+
+  ensureWebSocket(() => {
+    ws.send(JSON.stringify({ type: "text", text: txt }));
+  });
 });
 
 // --- Telemetry & Modals ---
@@ -526,16 +561,27 @@ copySummaryBtn.addEventListener("click", () => {
 });
 
 resetDemoBtn.addEventListener("click", async () => {
-  const res = await fetch("/api/reset-demo", { method: "POST" });
-  const data = await res.json();
-  resetTranscriptBubble();
-  transcriptFeed.innerHTML = `
-    <div class="bg-white border border-sky-100 rounded-xl p-3 text-xs text-slate-600 shadow-sm animate-fade-slide">
-      <div class="text-[10px] uppercase tracking-wider text-blue-600 font-bold mb-1">VaniKhata Ready</div>
-      Namaste! Bolkar ya likhkar apna khata, inventory, aur loan check karein.
-    </div>
-  `;
-  if (data.state) renderState(data.state);
+  resetDemoBtn.disabled = true;
+  const prevHtml = resetDemoBtn.innerHTML;
+  resetDemoBtn.innerHTML = `<span class="inline-block animate-spin mr-1">⟳</span> Resetting...`;
+  try {
+    const res = await fetch("/api/reset-demo", { method: "POST" });
+    const data = await res.json();
+    resetTranscriptBubble();
+    pendingHitlPoId = null;
+    pendingHitlItems = [];
+    hitlModal.classList.add("hidden");
+    transcriptFeed.innerHTML = `
+      <div class="bg-white border border-sky-100 rounded-xl p-3 text-xs text-slate-600 shadow-sm animate-fade-slide">
+        <div class="text-[10px] uppercase tracking-wider text-blue-600 font-bold mb-1">VaniKhata Ready</div>
+        Namaste! Bolkar ya likhkar apna khata, inventory, aur loan check karein.
+      </div>
+    `;
+    if (data.state) renderState(data.state);
+  } finally {
+    resetDemoBtn.disabled = false;
+    resetDemoBtn.innerHTML = prevHtml;
+  }
 });
 
 // --- Render Control Tower State ---

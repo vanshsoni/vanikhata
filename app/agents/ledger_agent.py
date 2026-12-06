@@ -7,7 +7,15 @@ import re
 import uuid
 from typing import Any
 
-from app.db import get_conn, now_ist_iso, today_ist_date
+from app.db import (
+    insert_ledger_row,
+    insert_receipt_row,
+    list_ledger_rows,
+    list_po_rows,
+    now_ist_iso,
+    today_ist_date,
+    update_ledger_row,
+)
 
 KHATA_HITL_THRESHOLD_INR = 2000.0
 _PENDING_KHATA_HITL: dict[str, dict[str, Any]] = {}
@@ -25,20 +33,16 @@ def _masked_phone(customer_name: str) -> str:
     return CUSTOMER_PHONES.get(customer_name.strip().lower(), "+91 98291-XX000")
 
 
-def _compute_customer_udhaar(conn: Any, customer_name: str) -> float:
-    row = conn.execute(
-        """
-        SELECT COALESCE(SUM(
-            CASE WHEN entry_type = 'udhaar' THEN amount_inr
-                 WHEN entry_type = 'payment_received' THEN -amount_inr
-                 ELSE 0 END
-        ), 0.0) AS bal
-        FROM khata_ledger
-        WHERE LOWER(customer_name) = LOWER(?)
-        """,
-        (customer_name.strip(),),
-    ).fetchone()
-    return round(float(row["bal"]), 2) if row else 0.0
+def _compute_customer_udhaar(rows: list[dict[str, Any]], customer_name: str) -> float:
+    bal = 0.0
+    target = customer_name.strip().lower()
+    for r in rows:
+        if r["customer_name"].strip().lower() == target:
+            if r["entry_type"] == "udhaar":
+                bal += float(r["amount_inr"])
+            elif r["entry_type"] == "payment_received":
+                bal -= float(r["amount_inr"])
+    return round(bal, 2)
 
 
 def _phonetic_key(name: str) -> str:
@@ -49,10 +53,9 @@ def _phonetic_key(name: str) -> str:
     return s
 
 
-def _find_similar_customer(conn: Any, candidate: str) -> tuple[str | None, bool]:
+def _find_similar_customer(rows: list[dict[str, Any]], candidate: str) -> tuple[str | None, bool]:
     """Return (matched_name, is_exact). Checks exact match first, then phonetic/fuzzy similarity."""
-    rows = conn.execute("SELECT DISTINCT customer_name FROM khata_ledger").fetchall()
-    existing = [r["customer_name"] for r in rows]
+    existing = list({r["customer_name"] for r in rows})
     cand_lower = candidate.strip().lower()
     for name in existing:
         if name.strip().lower() == cand_lower:
@@ -124,132 +127,140 @@ def record_khata_entry(
     final_units = draft.get("unit_details", "")
     ts = now_ist_iso()
 
-    with get_conn(db_path) as conn:
-        matched_name, is_exact = _find_similar_customer(conn, clean_name)
-        if matched_name and not is_exact and not confirm_new_customer:
-            _SESSION_DRAFTS[session_id] = draft
-            return {
-                "status": "AMBIGUOUS_CUSTOMER",
-                "spoken_name": clean_name,
-                "matched_existing_customer": matched_name,
-                "message": (
-                    f"Existing customer '{matched_name}' already exists (sounds like '{clean_name}'). "
-                    f"Ask the shopkeeper: 'Kya ye existing {matched_name} ke khate mein likhoon ya naya customer {clean_name} banau?'"
-                ),
-            }
-        if matched_name and is_exact:
-            clean_name = matched_name
+    existing_rows = list_ledger_rows(db_path)
+    matched_name, is_exact = _find_similar_customer(existing_rows, clean_name)
+    if matched_name and not is_exact and not confirm_new_customer:
+        _SESSION_DRAFTS[session_id] = draft
+        return {
+            "status": "AMBIGUOUS_CUSTOMER",
+            "spoken_name": clean_name,
+            "matched_existing_customer": matched_name,
+            "message": (
+                f"Existing customer '{matched_name}' already exists (sounds like '{clean_name}'). "
+                f"Ask the shopkeeper: 'Kya ye existing {matched_name} ke khate mein likhoon ya naya customer {clean_name} banau?'"
+            ),
+        }
+    if matched_name and is_exact:
+        clean_name = matched_name
 
-        # Clear draft now that all slots are resolved
-        _SESSION_DRAFTS.pop(session_id, None)
+    # Clear draft now that all slots are resolved
+    _SESSION_DRAFTS.pop(session_id, None)
 
-        # Deduplicate rapid identical tool calls (within 10 seconds)
-        recent_dup = conn.execute(
-            """
-            SELECT * FROM khata_ledger
-            WHERE LOWER(customer_name) = LOWER(?) AND entry_type = ? AND amount_inr = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (clean_name, normalized_type, amount),
-        ).fetchone()
-        if recent_dup:
-            from datetime import datetime
-            try:
-                prev_dt = datetime.fromisoformat(recent_dup["created_at"])
-                curr_dt = datetime.fromisoformat(ts)
-                if (curr_dt - prev_dt).total_seconds() <= 10.0:
-                    bal = _compute_customer_udhaar(conn, clean_name)
-                    return {
-                        "status": "RECORDED",
-                        "deduplicated": True,
-                        "ledger_id": recent_dup["id"],
-                        "customer_name": recent_dup["customer_name"],
-                        "entry_type": recent_dup["entry_type"],
-                        "amount_inr": recent_dup["amount_inr"],
-                        "items_summary": recent_dup["items_summary"],
-                        "total_udhaar_balance_inr": bal,
-                        "whatsapp_receipt_sent": True,
-                    }
-            except Exception:
-                pass
+    # Deduplicate rapid identical tool calls (within 10 seconds)
+    recent_dup = next(
+        (
+            r
+            for r in existing_rows
+            if r["customer_name"].strip().lower() == clean_name.lower()
+            and r["entry_type"] == normalized_type
+            and float(r["amount_inr"]) == amount
+        ),
+        None,
+    )
+    if recent_dup:
+        from datetime import datetime
+        try:
+            prev_dt = datetime.fromisoformat(recent_dup["created_at"])
+            curr_dt = datetime.fromisoformat(ts)
+            if (curr_dt - prev_dt).total_seconds() <= 10.0:
+                bal = _compute_customer_udhaar(existing_rows, clean_name)
+                return {
+                    "status": "RECORDED",
+                    "deduplicated": True,
+                    "ledger_id": recent_dup["id"],
+                    "customer_name": recent_dup["customer_name"],
+                    "entry_type": recent_dup["entry_type"],
+                    "amount_inr": recent_dup["amount_inr"],
+                    "items_summary": recent_dup["items_summary"],
+                    "total_udhaar_balance_inr": bal,
+                    "whatsapp_receipt_sent": True,
+                }
+        except Exception:
+            pass
 
-        if normalized_type == "udhaar" and amount > KHATA_HITL_THRESHOLD_INR and not confirm_high_value:
-            for existing_id, pending in _PENDING_KHATA_HITL.items():
-                if (
-                    pending["customer_name"].lower() == clean_name.lower()
-                    and pending["entry_type"] == normalized_type
-                    and float(pending["amount_inr"]) == amount
-                ):
-                    return {
-                        "status": "PENDING_APPROVAL",
-                        "deduplicated": True,
-                        "hitl_type": "khata",
-                        "po_id": existing_id,
-                        "customer_name": clean_name,
-                        "amount_inr": amount,
-                        "items_summary": pending["items_summary"],
-                        "requires_hitl_confirmation": True,
-                        "hitl_prompt_hi": (
-                            f"₹{amount:,.0f} ka {clean_name} ka udhaar ({pending['items_summary']}) "
-                            f"already approval ke liye ready hai — confirm karein?"
-                        ),
-                    }
-            hitl_id = f"KH-{uuid.uuid4().hex[:6].upper()}"
-            _PENDING_KHATA_HITL[hitl_id] = {
-                "customer_name": clean_name,
-                "entry_type": normalized_type,
-                "amount_inr": amount,
-                "items_summary": final_items,
-                "unit_details": final_units,
-                "db_path": db_path,
-            }
-            return {
-                "status": "PENDING_APPROVAL",
-                "hitl_type": "khata",
-                "po_id": hitl_id,
-                "customer_name": clean_name,
-                "amount_inr": amount,
-                "items_summary": final_items,
-                "requires_hitl_confirmation": True,
-                "hitl_prompt_hi": (
-                    f"₹{amount:,.0f} ka {clean_name} ka udhaar ({final_items}) "
-                    f"₹2,000 se zyada hai — confirm karein?"
-                ),
-            }
+    if normalized_type == "udhaar" and amount > KHATA_HITL_THRESHOLD_INR and not confirm_high_value:
+        for existing_id, pending in _PENDING_KHATA_HITL.items():
+            if (
+                pending["customer_name"].lower() == clean_name.lower()
+                and pending["entry_type"] == normalized_type
+                and float(pending["amount_inr"]) == amount
+            ):
+                return {
+                    "status": "PENDING_APPROVAL",
+                    "deduplicated": True,
+                    "hitl_type": "khata",
+                    "po_id": existing_id,
+                    "customer_name": clean_name,
+                    "amount_inr": amount,
+                    "items_summary": pending["items_summary"],
+                    "requires_hitl_confirmation": True,
+                    "hitl_prompt_hi": (
+                        f"₹{amount:,.0f} ka {clean_name} ka udhaar ({pending['items_summary']}) "
+                        f"already approval ke liye ready hai — confirm karein?"
+                    ),
+                }
+        hitl_id = f"KH-{uuid.uuid4().hex[:6].upper()}"
+        _PENDING_KHATA_HITL[hitl_id] = {
+            "customer_name": clean_name,
+            "entry_type": normalized_type,
+            "amount_inr": amount,
+            "items_summary": final_items,
+            "unit_details": final_units,
+            "db_path": db_path,
+        }
+        return {
+            "status": "PENDING_APPROVAL",
+            "hitl_type": "khata",
+            "po_id": hitl_id,
+            "customer_name": clean_name,
+            "amount_inr": amount,
+            "items_summary": final_items,
+            "requires_hitl_confirmation": True,
+            "hitl_prompt_hi": (
+                f"₹{amount:,.0f} ka {clean_name} ka udhaar ({final_items}) "
+                f"₹2,000 se zyada hai — confirm karein?"
+            ),
+        }
 
-        cur = conn.execute(
-            """
-            INSERT INTO khata_ledger (customer_name, entry_type, amount_inr, items_summary, unit_details, is_corrected, created_at)
-            VALUES (?, ?, ?, ?, ?, 0, ?)
-            """,
-            (clean_name, normalized_type, amount, final_items, final_units, ts),
+    new_row = {
+        "customer_name": clean_name,
+        "entry_type": normalized_type,
+        "amount_inr": amount,
+        "items_summary": final_items,
+        "unit_details": final_units,
+        "is_corrected": 0,
+        "created_at": ts,
+    }
+    ledger_id = insert_ledger_row(new_row, db_path=db_path)
+    new_balance = _compute_customer_udhaar([new_row, *existing_rows], clean_name)
+
+    if normalized_type == "udhaar":
+        wa_msg = (
+            f"नमस्ते {clean_name} जी, Sharma Kirana Store (Udaipur) में ₹{amount:,.0f} उधार "
+            f"({final_items}) दर्ज किया गया। कुल बाकी: ₹{new_balance:,.0f}।"
         )
-        ledger_id = cur.lastrowid
-        new_balance = _compute_customer_udhaar(conn, clean_name)
-
-        if normalized_type == "udhaar":
-            wa_msg = (
-                f"नमस्ते {clean_name} जी, Sharma Kirana Store (Udaipur) में ₹{amount:,.0f} उधार "
-                f"({final_items}) दर्ज किया गया। कुल बाकी: ₹{new_balance:,.0f}।"
-            )
-        elif normalized_type == "payment_received":
-            wa_msg = (
-                f"नमस्ते {clean_name} जी, Sharma Kirana Store में ₹{amount:,.0f} जमा प्राप्त हुए। "
-                f"शेष उधार: ₹{new_balance:,.0f}। धन्यवाद!"
-            )
-        else:
-            wa_msg = (
-                f"नमस्ते {clean_name} जी, Sharma Kirana Store में ₹{amount:,.0f} नकद खरीद "
-                f"({final_items}) की रसीद। धन्यवाद!"
-            )
-
-        conn.execute(
-            """
-            INSERT INTO whatsapp_receipts (ledger_id, customer_name, phone_masked, message_text, status, created_at)
-            VALUES (?, ?, ?, ?, 'SENT', ?)
-            """,
-            (ledger_id, clean_name, _masked_phone(clean_name), wa_msg, ts),
+    elif normalized_type == "payment_received":
+        wa_msg = (
+            f"नमस्ते {clean_name} जी, Sharma Kirana Store में ₹{amount:,.0f} जमा प्राप्त हुए। "
+            f"शेष उधार: ₹{new_balance:,.0f}। धन्यवाद!"
         )
+    else:
+        wa_msg = (
+            f"नमस्ते {clean_name} जी, Sharma Kirana Store में ₹{amount:,.0f} नकद खरीद "
+            f"({final_items}) की रसीद। धन्यवाद!"
+        )
+
+    insert_receipt_row(
+        {
+            "ledger_id": ledger_id,
+            "customer_name": clean_name,
+            "phone_masked": _masked_phone(clean_name),
+            "message_text": wa_msg,
+            "status": "SENT",
+            "created_at": ts,
+        },
+        db_path=db_path,
+    )
 
     return {
         "status": "RECORDED",
@@ -302,42 +313,50 @@ def correct_last_khata_entry(
 ) -> dict[str, Any]:
     """Correct the most recent ledger entry (used when user barges in mid-sentence)."""
     ts = now_ist_iso()
-    with get_conn(db_path) as conn:
-        last = conn.execute("SELECT * FROM khata_ledger ORDER BY id DESC LIMIT 1").fetchone()
-        if not last:
-            return {"status": "ERROR", "message": "Koi purani entry nahi mili."}
+    rows = list_ledger_rows(db_path)
+    if not rows:
+        return {"status": "ERROR", "message": "Koi purani entry nahi mili."}
 
-        old_customer = last["customer_name"]
-        updated_customer = new_customer_name.strip().title() if new_customer_name else old_customer
-        updated_amount = round(float(new_amount_inr), 2) if new_amount_inr is not None else float(last["amount_inr"])
-        updated_items = new_items_summary.strip() if new_items_summary else last["items_summary"]
-        updated_type = (
-            new_entry_type.strip().lower()
-            if new_entry_type and new_entry_type.strip().lower() in ("udhaar", "cash", "payment_received")
-            else last["entry_type"]
-        )
+    last = rows[0]
+    old_customer = last["customer_name"]
+    updated_customer = new_customer_name.strip().title() if new_customer_name else old_customer
+    updated_amount = round(float(new_amount_inr), 2) if new_amount_inr is not None else float(last["amount_inr"])
+    updated_items = new_items_summary.strip() if new_items_summary else last["items_summary"]
+    updated_type = (
+        new_entry_type.strip().lower()
+        if new_entry_type and new_entry_type.strip().lower() in ("udhaar", "cash", "payment_received")
+        else last["entry_type"]
+    )
 
-        conn.execute(
-            """
-            UPDATE khata_ledger
-            SET customer_name = ?, entry_type = ?, amount_inr = ?, items_summary = ?, is_corrected = 1
-            WHERE id = ?
-            """,
-            (updated_customer, updated_type, updated_amount, updated_items, last["id"]),
-        )
+    update_ledger_row(
+        last["id"],
+        {
+            "customer_name": updated_customer,
+            "entry_type": updated_type,
+            "amount_inr": updated_amount,
+            "items_summary": updated_items,
+            "is_corrected": 1,
+        },
+        db_path=db_path,
+    )
 
-        new_balance = _compute_customer_udhaar(conn, updated_customer)
-        wa_msg = (
-            f"सुधार रसीद: नमस्ते {updated_customer} जी, Sharma Kirana Store में ₹{updated_amount:,.0f} "
-            f"({updated_items}) {updated_type} अपडेट किया गया। कुल बाकी: ₹{new_balance:,.0f}।"
-        )
-        conn.execute(
-            """
-            INSERT INTO whatsapp_receipts (ledger_id, customer_name, phone_masked, message_text, status, created_at)
-            VALUES (?, ?, ?, ?, 'SENT', ?)
-            """,
-            (last["id"], updated_customer, _masked_phone(updated_customer), wa_msg, ts),
-        )
+    updated_rows = list_ledger_rows(db_path)
+    new_balance = _compute_customer_udhaar(updated_rows, updated_customer)
+    wa_msg = (
+        f"सुधार रसीद: नमस्ते {updated_customer} जी, Sharma Kirana Store में ₹{updated_amount:,.0f} "
+        f"({updated_items}) {updated_type} अपडेट किया गया। कुल बाकी: ₹{new_balance:,.0f}।"
+    )
+    insert_receipt_row(
+        {
+            "ledger_id": last["id"],
+            "customer_name": updated_customer,
+            "phone_masked": _masked_phone(updated_customer),
+            "message_text": wa_msg,
+            "status": "SENT",
+            "created_at": ts,
+        },
+        db_path=db_path,
+    )
 
     return {
         "status": "CORRECTED",
@@ -355,8 +374,7 @@ def correct_last_khata_entry(
 def get_customer_balance(customer_name: str, db_path: str | None = None) -> dict[str, Any]:
     """Fetch current net udhaar balance for a customer."""
     clean_name = customer_name.strip().title()
-    with get_conn(db_path) as conn:
-        bal = _compute_customer_udhaar(conn, clean_name)
+    bal = _compute_customer_udhaar(list_ledger_rows(db_path), clean_name)
     return {
         "customer_name": clean_name,
         "net_udhaar_inr": bal,
@@ -366,23 +384,16 @@ def get_customer_balance(customer_name: str, db_path: str | None = None) -> dict
 def generate_daily_summary(db_path: str | None = None) -> dict[str, Any]:
     """Aggregate today's kirana hisab and return a shareable WhatsApp summary card."""
     today = today_ist_date()
-    with get_conn(db_path) as conn:
-        rows = conn.execute(
-            "SELECT entry_type, amount_inr FROM khata_ledger WHERE created_at LIKE ?",
-            (f"{today}%",),
-        ).fetchall()
+    rows = [r for r in list_ledger_rows(db_path) if str(r.get("created_at", "")).startswith(today)]
 
-        cash_sales = sum(r["amount_inr"] for r in rows if r["entry_type"] == "cash")
-        udhaar_given = sum(r["amount_inr"] for r in rows if r["entry_type"] == "udhaar")
-        udhaar_recovered = sum(r["amount_inr"] for r in rows if r["entry_type"] == "payment_received")
-        total_tx = len(rows)
+    cash_sales = sum(r["amount_inr"] for r in rows if r["entry_type"] == "cash")
+    udhaar_given = sum(r["amount_inr"] for r in rows if r["entry_type"] == "udhaar")
+    udhaar_recovered = sum(r["amount_inr"] for r in rows if r["entry_type"] == "payment_received")
+    total_tx = len(rows)
 
-        pending_pos = conn.execute(
-            "SELECT COUNT(*) AS cnt, COALESCE(SUM(total_cost_inr), 0) AS amt FROM erp_purchase_orders WHERE status = 'PENDING_APPROVAL'"
-        ).fetchone()
-        queued_pos = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM erp_purchase_orders WHERE status = 'QUEUED_TO_ERP'"
-        ).fetchone()
+    pos = list_po_rows(db_path)
+    pending_cnt = sum(1 for p in pos if p["status"] == "PENDING_APPROVAL")
+    queued_cnt = sum(1 for p in pos if p["status"] == "QUEUED_TO_ERP")
 
     whatsapp_text = (
         f"📊 *Sharma Kirana Store, Udaipur — आज का हिसाब ({today})*\n"
@@ -390,7 +401,7 @@ def generate_daily_summary(db_path: str | None = None) -> dict[str, Any]:
         f"• नया उधार दिया: ₹{udhaar_given:,.0f}\n"
         f"• उधार वसूली (Recovered): ₹{udhaar_recovered:,.0f}\n"
         f"• कुल लेन-देन: {total_tx}\n"
-        f"• ERP ऑर्डर: {queued_pos['cnt']} Queued | {pending_pos['cnt']} Pending Approval"
+        f"• ERP ऑर्डर: {queued_cnt} Queued | {pending_cnt} Pending Approval"
     )
 
     return {
@@ -400,7 +411,7 @@ def generate_daily_summary(db_path: str | None = None) -> dict[str, Any]:
         "udhaar_given_inr": round(udhaar_given, 2),
         "udhaar_recovered_inr": round(udhaar_recovered, 2),
         "total_transactions": total_tx,
-        "pending_erp_approvals": int(pending_pos["cnt"]),
-        "queued_erp_orders": int(queued_pos["cnt"]),
+        "pending_erp_approvals": pending_cnt,
+        "queued_erp_orders": queued_cnt,
         "whatsapp_summary_text": whatsapp_text,
     }

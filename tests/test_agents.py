@@ -229,3 +229,22 @@ def test_telemetry_cost_under_budget():
     snap = tel.record_usage(None)
     assert snap["under_budget"] is True
     assert snap["cost_inr"] < 0.15
+
+
+def test_model_armor_passthrough_when_unconfigured(monkeypatch):
+    from app.security import screen_user_input
+
+    monkeypatch.delenv("MODEL_ARMOR_TEMPLATE", raising=False)
+    res = screen_user_input("Ramesh ke 500 udhaar likho")
+    assert res["allowed"] is True
+    assert res["mode"] == "passthrough"
+
+
+def test_adk_multi_agent_hierarchy():
+    from app.agents.adk_agents import ADK_TOOL_MAP, root_dispatcher_agent
+
+    assert root_dispatcher_agent.name == "vanikhata_root_dispatcher"
+    assert len(root_dispatcher_agent.sub_agents) == 3
+    assert "record_khata_entry" in ADK_TOOL_MAP
+    assert "check_inventory_and_create_po" in ADK_TOOL_MAP
+    assert "evaluate_nbfc_credit" in ADK_TOOL_MAP

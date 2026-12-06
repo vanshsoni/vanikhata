@@ -6,7 +6,15 @@ import json
 import uuid
 from typing import Any
 
-from app.db import get_conn, now_ist_iso
+from app.db import (
+    insert_po_row,
+    list_po_rows,
+    list_sku_rows,
+    now_ist_iso,
+    set_sku_stock,
+    update_po_row,
+    upsert_sku_row,
+)
 
 HITL_THRESHOLD_INR = 2000.0
 _SKU_DRAFTS: dict[str, dict[str, Any]] = {}
@@ -55,9 +63,8 @@ SKU_ALIASES = {
 }
 
 
-def _match_sku(conn: Any, sku_query: str) -> Any:
+def _match_sku(skus: list[dict[str, Any]], sku_query: str) -> dict[str, Any] | None:
     q = sku_query.strip().lower()
-    skus = conn.execute("SELECT * FROM inventory_skus").fetchall()
     for alias, code in SKU_ALIASES.items():
         if alias in q:
             for sku in skus:
@@ -75,41 +82,40 @@ def get_inventory_status(
     db_path: str | None = None,
 ) -> dict[str, Any]:
     """Read-only inventory check: return specific SKU stock or all low-stock items without placing any order."""
-    with get_conn(db_path) as conn:
-        if sku_query and sku_query.strip():
-            sku = _match_sku(conn, sku_query)
-            if not sku:
-                return {"status": "SKU_NOT_FOUND", "message": f"'{sku_query}' inventory mein nahi mila."}
-            is_low = int(sku["current_stock"]) <= int(sku["reorder_threshold"])
-            return {
-                "status": "STOCK_INFO",
-                "sku_code": sku["sku_code"],
-                "sku_name": sku["name_en"],
-                "current_stock": sku["current_stock"],
-                "unit": sku["unit"],
-                "reorder_threshold": sku["reorder_threshold"],
-                "is_low_stock": is_low,
-                "unit_cost_inr": sku["unit_cost_inr"],
-                "retail_price_inr": sku["retail_price_inr"],
-            }
-
-        rows = conn.execute("SELECT * FROM inventory_skus ORDER BY current_stock ASC").fetchall()
-        low_items = [
-            {
-                "sku_name": r["name_en"],
-                "current_stock": r["current_stock"],
-                "unit": r["unit"],
-                "reorder_threshold": r["reorder_threshold"],
-            }
-            for r in rows
-            if int(r["current_stock"]) <= int(r["reorder_threshold"])
-        ]
+    skus = list_sku_rows(db_path)
+    if sku_query and sku_query.strip():
+        sku = _match_sku(skus, sku_query)
+        if not sku:
+            return {"status": "SKU_NOT_FOUND", "message": f"'{sku_query}' inventory mein nahi mila."}
+        is_low = int(sku["current_stock"]) <= int(sku["reorder_threshold"])
         return {
-            "status": "LOW_STOCK_REPORT",
-            "low_stock_count": len(low_items),
-            "low_stock_items": low_items,
-            "total_skus": len(rows),
+            "status": "STOCK_INFO",
+            "sku_code": sku["sku_code"],
+            "sku_name": sku["name_en"],
+            "current_stock": sku["current_stock"],
+            "unit": sku["unit"],
+            "reorder_threshold": sku["reorder_threshold"],
+            "is_low_stock": is_low,
+            "unit_cost_inr": sku["unit_cost_inr"],
+            "retail_price_inr": sku["retail_price_inr"],
         }
+
+    low_items = [
+        {
+            "sku_name": r["name_en"],
+            "current_stock": r["current_stock"],
+            "unit": r["unit"],
+            "reorder_threshold": r["reorder_threshold"],
+        }
+        for r in skus
+        if int(r["current_stock"]) <= int(r["reorder_threshold"])
+    ]
+    return {
+        "status": "LOW_STOCK_REPORT",
+        "low_stock_count": len(low_items),
+        "low_stock_items": low_items,
+        "total_skus": len(skus),
+    }
 
 
 def add_inventory_sku(
@@ -168,16 +174,21 @@ def add_inventory_sku(
     retail_unit = draft.get("retail_unit_label", "unit")
     distributor = draft.get("distributor_name", "Mewar FMCG Distributors, Udaipur")
 
-    with get_conn(db_path) as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO inventory_skus (
-                sku_code, name_en, name_hi, unit, current_stock, reorder_threshold,
-                unit_cost_inr, retail_unit_label, retail_price_inr, distributor_name
-            ) VALUES (?, ?, ?, ?, ?, 4, ?, ?, ?, ?)
-            """,
-            (sku_code, clean_name, clean_name, stock_unit, stock, wholesale, retail_unit, retail, distributor),
-        )
+    upsert_sku_row(
+        {
+            "sku_code": sku_code,
+            "name_en": clean_name,
+            "name_hi": clean_name,
+            "unit": stock_unit,
+            "current_stock": stock,
+            "reorder_threshold": 4,
+            "unit_cost_inr": wholesale,
+            "retail_unit_label": retail_unit,
+            "retail_price_inr": retail,
+            "distributor_name": distributor,
+        },
+        db_path=db_path,
+    )
 
     return {
         "status": "SKU_ADDED",
@@ -198,18 +209,15 @@ def update_inventory_stock(
 ) -> dict[str, Any]:
     """Update current stock count for an SKU when the shopkeeper reports actual shelf stock."""
     qty = max(0, int(new_stock))
-    with get_conn(db_path) as conn:
-        sku = _match_sku(conn, sku_query)
-        if not sku:
-            available = [r["name_en"] for r in conn.execute("SELECT name_en FROM inventory_skus").fetchall()]
-            return {
-                "status": "SKU_NOT_FOUND",
-                "message": f"'{sku_query}' catalog mein nahi mila. Available SKUs: {', '.join(available)}",
-            }
-        conn.execute(
-            "UPDATE inventory_skus SET current_stock = ? WHERE sku_code = ?",
-            (qty, sku["sku_code"]),
-        )
+    skus = list_sku_rows(db_path)
+    sku = _match_sku(skus, sku_query)
+    if not sku:
+        available = [r["name_en"] for r in skus]
+        return {
+            "status": "SKU_NOT_FOUND",
+            "message": f"'{sku_query}' catalog mein nahi mila. Available SKUs: {', '.join(available)}",
+        }
+    set_sku_stock(sku["sku_code"], qty, db_path=db_path)
     return {
         "status": "STOCK_UPDATED",
         "sku_code": sku["sku_code"],
@@ -227,91 +235,90 @@ def check_inventory_and_create_po(
 ) -> dict[str, Any]:
     """Check SKU inventory and create a Purchase Order with mandatory HITL gate if > ₹2,000 or stock is already healthy."""
     qty = max(1, int(quantity))
-    with get_conn(db_path) as conn:
-        sku = _match_sku(conn, sku_query)
-        if not sku:
-            available = [r["name_en"] for r in conn.execute("SELECT name_en FROM inventory_skus").fetchall()]
+    skus = list_sku_rows(db_path)
+    sku = _match_sku(skus, sku_query)
+    if not sku:
+        available = [r["name_en"] for r in skus]
+        return {
+            "status": "SKU_NOT_FOUND",
+            "message": f"'{sku_query}' catalog mein nahi mila. Available SKUs: {', '.join(available)}",
+        }
+
+    total_cost = round(float(sku["unit_cost_inr"]) * qty, 2)
+    stock_is_healthy = int(sku["current_stock"]) > int(sku["reorder_threshold"])
+    requires_hitl = total_cost > HITL_THRESHOLD_INR or stock_is_healthy
+    ts = now_ist_iso()
+
+    # Deduplicate: if an identical PENDING_APPROVAL PO exists OR an identical QUEUED_TO_ERP PO was created in the last 15s
+    existing_po = next(
+        (
+            p
+            for p in list_po_rows(db_path)
+            if p["sku_code"] == sku["sku_code"]
+            and int(p["quantity"]) == qty
+            and p["status"] in ("PENDING_APPROVAL", "QUEUED_TO_ERP")
+        ),
+        None,
+    )
+    if existing_po:
+        is_dup = existing_po["status"] == "PENDING_APPROVAL"
+        if not is_dup:
+            from datetime import datetime
+            try:
+                prev_dt = datetime.fromisoformat(existing_po["created_at"])
+                curr_dt = datetime.fromisoformat(ts)
+                is_dup = (curr_dt - prev_dt).total_seconds() <= 15.0
+            except Exception:
+                is_dup = False
+        if is_dup:
             return {
-                "status": "SKU_NOT_FOUND",
-                "message": f"'{sku_query}' catalog mein nahi mila. Available SKUs: {', '.join(available)}",
+                "status": existing_po["status"],
+                "deduplicated": True,
+                "po_id": existing_po["po_id"],
+                "sku_code": sku["sku_code"],
+                "sku_name": sku["name_en"],
+                "unit": sku["unit"],
+                "current_stock": sku["current_stock"],
+                "reorder_threshold": sku["reorder_threshold"],
+                "quantity": qty,
+                "total_cost_inr": total_cost,
+                "requires_hitl_confirmation": existing_po["status"] == "PENDING_APPROVAL",
+                "hitl_prompt_hi": f"₹{total_cost:,.0f} ka {sku['name_en']} ({qty} {sku['unit']}) order already logged hai.",
+                "erp_payload": json.loads(existing_po["erp_payload_json"]),
             }
 
-        total_cost = round(float(sku["unit_cost_inr"]) * qty, 2)
-        stock_is_healthy = int(sku["current_stock"]) > int(sku["reorder_threshold"])
-        requires_hitl = total_cost > HITL_THRESHOLD_INR or stock_is_healthy
-        ts = now_ist_iso()
+    status = "PENDING_APPROVAL" if requires_hitl else "QUEUED_TO_ERP"
+    po_id = f"PO-{uuid.uuid4().hex[:6].upper()}"
 
-        # Deduplicate: if an identical PENDING_APPROVAL PO exists OR an identical QUEUED_TO_ERP PO was created in the last 15s
-        existing_po = conn.execute(
-            """
-            SELECT * FROM erp_purchase_orders
-            WHERE sku_code = ? AND quantity = ? AND status IN ('PENDING_APPROVAL', 'QUEUED_TO_ERP')
-            ORDER BY created_at DESC LIMIT 1
-            """,
-            (sku["sku_code"], qty),
-        ).fetchone()
-        if existing_po:
-            is_dup = existing_po["status"] == "PENDING_APPROVAL"
-            if not is_dup:
-                from datetime import datetime
-                try:
-                    prev_dt = datetime.fromisoformat(existing_po["created_at"])
-                    curr_dt = datetime.fromisoformat(ts)
-                    is_dup = (curr_dt - prev_dt).total_seconds() <= 15.0
-                except Exception:
-                    is_dup = False
-            if is_dup:
-                return {
-                    "status": existing_po["status"],
-                    "deduplicated": True,
-                    "po_id": existing_po["po_id"],
-                    "sku_code": sku["sku_code"],
-                    "sku_name": sku["name_en"],
-                    "unit": sku["unit"],
-                    "current_stock": sku["current_stock"],
-                    "reorder_threshold": sku["reorder_threshold"],
-                    "quantity": qty,
-                    "total_cost_inr": total_cost,
-                    "requires_hitl_confirmation": existing_po["status"] == "PENDING_APPROVAL",
-                    "hitl_prompt_hi": f"₹{total_cost:,.0f} ka {sku['name_en']} ({qty} {sku['unit']}) order already logged hai.",
-                    "erp_payload": json.loads(existing_po["erp_payload_json"]),
-                }
+    erp_payload = {
+        "erp_system": "Mewar-Distributor-SAP-B1",
+        "po_id": po_id,
+        "store_id": "SHARMA-KIRANA-UDR-01",
+        "distributor": sku["distributor_name"],
+        "sku_code": sku["sku_code"],
+        "sku_name": sku["name_en"],
+        "quantity": qty,
+        "unit": sku["unit"],
+        "unit_cost_inr": sku["unit_cost_inr"],
+        "total_cost_inr": total_cost,
+        "approval_mode": "HITL_VOICE_OR_TAP" if requires_hitl else "AUTO_UNDER_LIMIT",
+        "status": status,
+    }
 
-        status = "PENDING_APPROVAL" if requires_hitl else "QUEUED_TO_ERP"
-        po_id = f"PO-{uuid.uuid4().hex[:6].upper()}"
-
-        erp_payload = {
-            "erp_system": "Mewar-Distributor-SAP-B1",
+    insert_po_row(
+        {
             "po_id": po_id,
-            "store_id": "SHARMA-KIRANA-UDR-01",
-            "distributor": sku["distributor_name"],
             "sku_code": sku["sku_code"],
             "sku_name": sku["name_en"],
             "quantity": qty,
-            "unit": sku["unit"],
-            "unit_cost_inr": sku["unit_cost_inr"],
             "total_cost_inr": total_cost,
-            "approval_mode": "HITL_VOICE_OR_TAP" if requires_hitl else "AUTO_UNDER_LIMIT",
             "status": status,
-        }
-
-        conn.execute(
-            """
-            INSERT INTO erp_purchase_orders (po_id, sku_code, sku_name, quantity, total_cost_inr, status, erp_payload_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                po_id,
-                sku["sku_code"],
-                sku["name_en"],
-                qty,
-                total_cost,
-                status,
-                json.dumps(erp_payload, ensure_ascii=False),
-                ts,
-                ts,
-            ),
-        )
+            "erp_payload_json": json.dumps(erp_payload, ensure_ascii=False),
+            "created_at": ts,
+            "updated_at": ts,
+        },
+        db_path=db_path,
+    )
 
     if stock_is_healthy and total_cost > HITL_THRESHOLD_INR:
         prompt_hi = (
@@ -355,40 +362,28 @@ def resolve_hitl_po(
     new_status = "QUEUED_TO_ERP" if is_confirm else "CANCELLED"
     ts = now_ist_iso()
 
-    with get_conn(db_path) as conn:
-        if po_id:
-            row = conn.execute(
-                "SELECT * FROM erp_purchase_orders WHERE po_id = ?",
-                (po_id.strip().upper(),),
-            ).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT * FROM erp_purchase_orders WHERE status = 'PENDING_APPROVAL' ORDER BY created_at DESC LIMIT 1"
-            ).fetchone()
+    pos = list_po_rows(db_path)
+    if po_id:
+        row = next((p for p in pos if p["po_id"] == po_id.strip().upper()), None)
+    else:
+        row = next((p for p in pos if p["status"] == "PENDING_APPROVAL"), None)
 
-        if not row:
-            return {"status": "NOT_FOUND", "message": "Koi pending approval purchase order nahi mila."}
+    if not row:
+        return {"status": "NOT_FOUND", "message": "Koi pending approval purchase order nahi mila."}
 
-        if row["status"] != "PENDING_APPROVAL":
-            return {
-                "status": "ALREADY_RESOLVED",
-                "po_id": row["po_id"],
-                "current_status": row["status"],
-                "message": f"Order {row['po_id']} already {row['status']} hai.",
-            }
+    if row["status"] != "PENDING_APPROVAL":
+        return {
+            "status": "ALREADY_RESOLVED",
+            "po_id": row["po_id"],
+            "current_status": row["status"],
+            "message": f"Order {row['po_id']} already {row['status']} hai.",
+        }
 
-        payload = json.loads(row["erp_payload_json"])
-        payload["status"] = new_status
-        payload["confirmed_at"] = ts
+    payload = json.loads(row["erp_payload_json"])
+    payload["status"] = new_status
+    payload["confirmed_at"] = ts
 
-        conn.execute(
-            """
-            UPDATE erp_purchase_orders
-            SET status = ?, erp_payload_json = ?, updated_at = ?
-            WHERE po_id = ?
-            """,
-            (new_status, json.dumps(payload, ensure_ascii=False), ts, row["po_id"]),
-        )
+    update_po_row(row["po_id"], new_status, json.dumps(payload, ensure_ascii=False), ts, db_path=db_path)
 
     return {
         "status": new_status,
@@ -433,41 +428,41 @@ def calculate_retail_bill(
     unmatched: list[str] = []
     total_bill = 0.0
 
-    with get_conn(db_path) as conn:
-        for item in items:
-            sku_query = str(item.get("sku_query", "")).strip()
-            qty = float(item.get("quantity", 1) or 1)
-            unit_hint = str(item.get("unit", "")).strip().lower()
-            sku = _match_sku(conn, sku_query)
-            if not sku:
-                unmatched.append(sku_query)
-                continue
+    skus = list_sku_rows(db_path)
+    for item in items:
+        sku_query = str(item.get("sku_query", "")).strip()
+        qty = float(item.get("quantity", 1) or 1)
+        unit_hint = str(item.get("unit", "")).strip().lower()
+        sku = _match_sku(skus, sku_query)
+        if not sku:
+            unmatched.append(sku_query)
+            continue
 
-            # Convert Indian unit hints
-            effective_qty = qty
-            if "pao" in unit_hint:
-                effective_qty = qty * 0.25
-            elif "aadha" in unit_hint or "half" in unit_hint:
-                effective_qty = qty * 0.5
+        # Convert Indian unit hints
+        effective_qty = qty
+        if "pao" in unit_hint:
+            effective_qty = qty * 0.25
+        elif "aadha" in unit_hint or "half" in unit_hint:
+            effective_qty = qty * 0.5
 
-            if unit_hint in ("peti", "bori", "tin", "wholesale"):
-                unit_price = round(float(sku["unit_cost_inr"]) * 1.12, 2)
-                unit_label = sku["unit"]
-            else:
-                unit_price = float(sku["retail_price_inr"] or sku["unit_cost_inr"])
-                unit_label = unit_hint or sku["retail_unit_label"]
+        if unit_hint in ("peti", "bori", "tin", "wholesale"):
+            unit_price = round(float(sku["unit_cost_inr"]) * 1.12, 2)
+            unit_label = sku["unit"]
+        else:
+            unit_price = float(sku["retail_price_inr"] or sku["unit_cost_inr"])
+            unit_label = unit_hint or sku["retail_unit_label"]
 
-            line_total = round(effective_qty * unit_price, 2)
-            total_bill += line_total
-            line_items.append(
-                {
-                    "sku_name": sku["name_en"],
-                    "quantity": qty,
-                    "unit": unit_label,
-                    "unit_price_inr": unit_price,
-                    "line_total_inr": line_total,
-                }
-            )
+        line_total = round(effective_qty * unit_price, 2)
+        total_bill += line_total
+        line_items.append(
+            {
+                "sku_name": sku["name_en"],
+                "quantity": qty,
+                "unit": unit_label,
+                "unit_price_inr": unit_price,
+                "line_total_inr": line_total,
+            }
+        )
 
     return {
         "status": "BILL_CALCULATED",
