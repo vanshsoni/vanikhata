@@ -1,0 +1,280 @@
+"""SQLite persistence layer mirroring Cloud Firestore collections for VaniKhata."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Generator
+
+DEFAULT_DB_PATH = os.getenv("DB_PATH", "vanikhata.db")
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def now_ist_iso() -> str:
+    """Return current IST timestamp in ISO-8601 format."""
+    return datetime.now(IST).isoformat(timespec="seconds")
+
+
+def today_ist_date() -> str:
+    """Return today's date in IST (YYYY-MM-DD)."""
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
+
+def get_db_path(db_path: str | None = None) -> str:
+    return db_path or os.getenv("DB_PATH", DEFAULT_DB_PATH)
+
+
+def _ensure_tables(conn: sqlite3.Connection) -> None:
+    """Create tables if missing and seed SKU catalog if empty."""
+    cur = conn.cursor()
+    cur.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS khata_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_name TEXT NOT NULL,
+            entry_type TEXT NOT NULL CHECK(entry_type IN ('udhaar', 'cash', 'payment_received')),
+            amount_inr REAL NOT NULL,
+            items_summary TEXT NOT NULL,
+            unit_details TEXT DEFAULT '',
+            is_corrected INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS whatsapp_receipts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ledger_id INTEGER,
+            customer_name TEXT NOT NULL,
+            phone_masked TEXT NOT NULL,
+            message_text TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'SENT',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS inventory_skus (
+            sku_code TEXT PRIMARY KEY,
+            name_en TEXT NOT NULL,
+            name_hi TEXT NOT NULL,
+            unit TEXT NOT NULL,
+            current_stock INTEGER NOT NULL,
+            reorder_threshold INTEGER NOT NULL,
+            unit_cost_inr REAL NOT NULL,
+            retail_unit_label TEXT NOT NULL DEFAULT 'unit',
+            retail_price_inr REAL NOT NULL DEFAULT 0.0,
+            distributor_name TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS erp_purchase_orders (
+            po_id TEXT PRIMARY KEY,
+            sku_code TEXT NOT NULL,
+            sku_name TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            total_cost_inr REAL NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('PENDING_APPROVAL', 'QUEUED_TO_ERP', 'CANCELLED')),
+            erp_payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            role TEXT NOT NULL CHECK(role IN ('user', 'agent')),
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS nbfc_credit_profile (
+            store_id TEXT PRIMARY KEY,
+            store_name TEXT NOT NULL,
+            monthly_verified_cashflow_inr REAL NOT NULL,
+            udhaar_recovery_rate REAL NOT NULL,
+            eligibility_score INTEGER NOT NULL,
+            max_loan_limit_inr REAL NOT NULL,
+            interest_tier TEXT NOT NULL,
+            citations_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+
+    count = cur.execute("SELECT COUNT(*) FROM inventory_skus").fetchone()[0]
+    if count == 0:
+        _seed_data(conn)
+
+
+@contextmanager
+def get_conn(db_path: str | None = None) -> Generator[sqlite3.Connection, None, None]:
+    """Yield a SQLite connection with Row factory enabled and schema ensured."""
+    conn = sqlite3.connect(get_db_path(db_path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        _ensure_tables(conn)
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db(db_path: str | None = None, force_reset: bool = False) -> None:
+    """Create tables if missing and reset data if force_reset is True."""
+    path = get_db_path(db_path)
+    conn = sqlite3.connect(path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        if force_reset:
+            conn.executescript(
+                """
+                DROP TABLE IF EXISTS chat_history;
+                DROP TABLE IF EXISTS whatsapp_receipts;
+                DROP TABLE IF EXISTS khata_ledger;
+                DROP TABLE IF EXISTS erp_purchase_orders;
+                DROP TABLE IF EXISTS inventory_skus;
+                DROP TABLE IF EXISTS nbfc_credit_profile;
+                """
+            )
+        _ensure_tables(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_data(conn: sqlite3.Connection) -> None:
+    """Seed 15 realistic kirana inventory SKUs and initial store credit shell."""
+    skus = [
+        ("SKU-PARLE-G", "Parle-G Biscuit", "पारले-जी बिस्कुट", "peti", 2, 5, 300.0, "packet", 10.0, "Mewar FMCG Distributors, Udaipur"),
+        ("SKU-CHINI", "Chini (Sugar)", "चीनी", "bori (50kg)", 4, 3, 2150.0, "kg", 46.0, "Rajasthan Agro Wholesale"),
+        ("SKU-OIL", "Mustard Oil (Sarson Tel)", "सरसों तेल (15L)", "tin", 2, 4, 2250.0, "litre", 165.0, "Mewar FMCG Distributors, Udaipur"),
+        ("SKU-SALT", "Tata Salt", "टाटा नमक (25kg)", "peti", 8, 4, 625.0, "packet", 28.0, "Mewar FMCG Distributors, Udaipur"),
+        ("SKU-ATTA", "Aashirvaad Atta", "आशीर्वाद आटा (10kg)", "bag", 6, 5, 420.0, "kg", 45.0, "Rajasthan Agro Wholesale"),
+        ("SKU-CHAI", "Tata Tea Gold", "टाटा चाय", "peti", 1, 3, 1450.0, "packet", 140.0, "Mewar FMCG Distributors, Udaipur"),
+        ("SKU-MAGGI", "Maggi Noodles (70g)", "मैगी नूडल्स", "peti", 7, 4, 960.0, "packet", 14.0, "Mewar FMCG Distributors, Udaipur"),
+        ("SKU-DAAL", "Toor Dal (Arhar)", "अरहर दाल (30kg)", "bori", 5, 3, 3900.0, "kg", 145.0, "Rajasthan Agro Wholesale"),
+        ("SKU-BESAN", "Fortune Besan", "बेसन (1kg x 20)", "peti", 2, 4, 1780.0, "kg", 98.0, "Rajasthan Agro Wholesale"),
+        ("SKU-SURF", "Surf Excel Easy Wash", "सर्फ एक्सेल", "peti", 9, 4, 1320.0, "kg", 125.0, "Udaipur HUL Stockist"),
+        ("SKU-LIFEBUOY", "Lifebuoy Soap (4-Pack)", "लाइफबॉय साबुन", "peti", 6, 3, 1140.0, "pack", 110.0, "Udaipur HUL Stockist"),
+        ("SKU-COLGATE", "Colgate Strong Teeth", "कोलगेट टूथपेस्ट", "box", 10, 4, 880.0, "tube", 55.0, "Mewar FMCG Distributors, Udaipur"),
+        ("SKU-GHEE", "Amul Pure Ghee (1L)", "अमूल घी", "tin", 3, 4, 610.0, "litre", 650.0, "Saras Dairy & Foods, Udaipur"),
+        ("SKU-RICE", "India Gate Basmati Rice", "बासमती चावल (25kg)", "bag", 5, 3, 2450.0, "kg", 115.0, "Rajasthan Agro Wholesale"),
+        ("SKU-MIRCHI", "MDH Deggi Mirch", "एमडीएच मिर्च", "box", 8, 3, 740.0, "box", 85.0, "Mewar FMCG Distributors, Udaipur"),
+    ]
+    conn.executemany(
+        """
+        INSERT INTO inventory_skus (
+            sku_code, name_en, name_hi, unit, current_stock, reorder_threshold,
+            unit_cost_inr, retail_unit_label, retail_price_inr, distributor_name
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        skus,
+    )
+
+    initial_citations = [
+        "Waiting for live counter transactions to compute NBFC underwriting score.",
+    ]
+    conn.execute(
+        """
+        INSERT INTO nbfc_credit_profile (
+            store_id, store_name, monthly_verified_cashflow_inr, udhaar_recovery_rate,
+            eligibility_score, max_loan_limit_inr, interest_tier, citations_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "SHARMA-KIRANA-UDR-01",
+            "Sharma Kirana Store, Udaipur",
+            0.0,
+            0.0,
+            0,
+            0.0,
+            "Pending Evaluation",
+            json.dumps(initial_citations, ensure_ascii=False),
+            now_ist_iso(),
+        ),
+    )
+
+
+def save_chat_message(role: str, text: str, db_path: str | None = None) -> None:
+    """Persist a user or agent transcript turn to chat_history."""
+    clean = text.strip()
+    if not clean or role not in ("user", "agent"):
+        return
+    with get_conn(db_path) as conn:
+        conn.execute(
+            "INSERT INTO chat_history (role, text, created_at) VALUES (?, ?, ?)",
+            (role, clean, now_ist_iso()),
+        )
+
+
+def fetch_full_state(db_path: str | None = None) -> dict[str, Any]:
+    """Return a complete snapshot of all collections for the Control Tower UI."""
+    with get_conn(db_path) as conn:
+        ledger = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM khata_ledger ORDER BY id DESC LIMIT 50"
+            ).fetchall()
+        ]
+        receipts = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM whatsapp_receipts ORDER BY id DESC LIMIT 30"
+            ).fetchall()
+        ]
+        skus = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM inventory_skus ORDER BY current_stock ASC"
+            ).fetchall()
+        ]
+        pos = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM erp_purchase_orders ORDER BY created_at DESC"
+            ).fetchall()
+        ]
+        for po in pos:
+            po["erp_payload"] = json.loads(po["erp_payload_json"])
+
+        credit_row = conn.execute(
+            "SELECT * FROM nbfc_credit_profile WHERE store_id = 'SHARMA-KIRANA-UDR-01'"
+        ).fetchone()
+        credit = dict(credit_row) if credit_row else {}
+        if credit:
+            credit["citations"] = json.loads(credit["citations_json"])
+
+        # Compute customer net udhaar balances
+        balance_rows = conn.execute(
+            """
+            SELECT customer_name,
+                   SUM(CASE WHEN entry_type = 'udhaar' THEN amount_inr
+                            WHEN entry_type = 'payment_received' THEN -amount_inr
+                            ELSE 0 END) AS net_udhaar
+            FROM khata_ledger
+            GROUP BY customer_name
+            ORDER BY net_udhaar DESC
+            """
+        ).fetchall()
+        customer_balances = [
+            {"customer_name": r["customer_name"], "net_udhaar": round(r["net_udhaar"] or 0.0, 2)}
+            for r in balance_rows
+        ]
+
+        chat_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, role, text, created_at FROM chat_history ORDER BY id ASC LIMIT 100"
+            ).fetchall()
+        ]
+
+        return {
+            "store_name": "Sharma Kirana Store, Udaipur",
+            "khata_ledger": ledger,
+            "customer_balances": customer_balances,
+            "whatsapp_receipts": receipts,
+            "inventory_skus": skus,
+            "erp_purchase_orders": pos,
+            "nbfc_credit_profile": credit,
+            "chat_history": chat_rows,
+        }
